@@ -32,3 +32,13 @@ La firma de las 14 DLL mostró la misma huella de certificado:
 El script de compilación exige tanto el hash fijo del instalador como los 14
 hashes individuales. No se han ejecutado estas DLL. La compilación permanece
 bloqueada por otras revisiones pendientes descritas en `SECURITY.md`.
+
+## URL fija para reproducir la compilación 14
+
+La ejecución 52065397028 rechazó la descarga del enlace de última versión porque
+su SHA-256 ya no coincidía. Ahora se usa la dirección de Microsoft para la
+[versión 14.51.36247.0 del catálogo WinGet](https://github.com/microsoft/winget-pkgs/tree/master/manifests/m/Microsoft/VCRedist/2015%2B/x64/14.51.36247.0).
+Se volvió a descargar el archivo sin ejecutarlo. El tamaño, la versión, el
+SHA-256, la firma Authenticode válida y la huella de Microsoft coinciden con
+la tabla anterior. Se mantienen los 14 hashes de DLL y el rechazo de cualquier
+instalador distinto.

@@ -4,9 +4,9 @@ ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 DEST="$ROOT/app/Madeira/x86_64-vcruntime"
 CACHE="$ROOT/toolchains/downloads"
 EXE="${VC_REDIST_X64:-$CACHE/vc_redist.x64.exe}"
-URL="https://aka.ms/vc14/vc_redist.x64.exe"
-# The aka.ms URL changes over time. Only this reviewed, signed installer and
-# the individually reviewed DLLs below may enter the IPA.
+URL="https://download.visualstudio.microsoft.com/download/pr/ebdab8e5-1d7b-4d9f-a11b-cbb1720c3b12/843068991DAAA1F73AD9F6239BCE4D0F6A07A51F18C37EA2A867E9BECA71295C/VC_redist.x64.exe"
+# Microsoft WinGet 14.51.36247.0. Keep the reviewed installer and per-DLL
+# digests independent of the download URL, including local file overrides.
 EXPECTED_SHA256=843068991daaa1f73ad9f6239bce4d0f6a07a51f18c37ea2a867e9beca71295c
 if [[ -n "${VC_REDIST_X64_SHA256:-}" &&
       "$(printf '%s' "$VC_REDIST_X64_SHA256" | tr 'A-F' 'a-f')" != "$EXPECTED_SHA256" ]]; then
@@ -35,7 +35,7 @@ mkdir -p "$DEST" "$CACHE"
 
 if [[ ! -f "$EXE" ]]; then
   echo "Downloading the official Microsoft Visual C++ x64 Redistributable..."
-  curl -fL "$URL" -o "$EXE"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --show-error --retry 2 "$URL" -o "$EXE"
 fi
 ACTUAL_SHA256="$(shasum -a 256 "$EXE" | awk '{print $1}')"
 [[ "$ACTUAL_SHA256" == "$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')" ]] || {
