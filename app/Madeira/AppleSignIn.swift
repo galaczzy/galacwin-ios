@@ -168,6 +168,11 @@ private let secondFactorCallback: MadeiraAppleTwoFactorCallback = { context, req
     @Published private(set) var failure: String?
     private var secondFactor: SecondFactor?
 
+    /// Memory+ may borrow the sign-in flow for one operation. It never writes
+    /// the result to the keychain or enrolls this user in automatic refresh.
+    private let temporary: ((SigningAccount) -> Void)?
+    init(temporary: ((SigningAccount) -> Void)? = nil) { self.temporary = temporary }
+
     var working: Bool { phase != .entering && phase != .done }
 
     /// What the library returns for a sign-in that worked.
@@ -253,14 +258,15 @@ private let secondFactorCallback: MadeiraAppleTwoFactorCallback = { context, req
         phase = .working
         // The identity of a sign-in Apple already trusts is signed in as again: with
         // it, Apple seldom asks for the second factor a second time.
-        let held = SigningAccountStore.load()
+        let oneTime = temporary != nil
+        let held = oneTime ? nil : SigningAccountStore.load()
         let team = SigningProfile.embedded?.teamID
         LogStore.shared.log("[signing] sign-in started identity=\(held == nil ? "new" : "kept")")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { () throws -> SigningAccount in
                 let signed = try Self.signIn(appleID: appleID, password: password, held: held, bridge: bridge)
                 return try signed.answer.account(appleID: appleID, signedBy: team,
-                                                 through: Self.servers(after: [signed.server] + (held?.anisetteServers ?? [])))
+                                                 through: oneTime ? [signed.server] : Self.servers(after: [signed.server] + (held?.anisetteServers ?? [])))
             }
             Task { @MainActor [weak self] in self?.finished(result, for: bridge) }
         }
@@ -321,6 +327,11 @@ private let secondFactorCallback: MadeiraAppleTwoFactorCallback = { context, req
         secondFactor = nil
         switch result {
         case .success(let account):
+            if let temporary {
+                phase = .done
+                temporary(account)
+                return
+            }
             guard SigningAccountStore.store(account) else {
                 phase = .entering
                 failure = "Madeira couldn't keep the sign-in in this device's Keychain."
@@ -349,8 +360,14 @@ private let secondFactorCallback: MadeiraAppleTwoFactorCallback = { context, req
 /// when Apple asks for it.
 struct AppleSignInSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var signIn = AppleSignIn()
-    @State private var appleID = SigningRefresh.shared.account?.appleID ?? ""
+    @StateObject private var signIn: AppleSignIn
+    @State private var appleID: String
+    private let oneTime: Bool
+    init(temporary: ((SigningAccount) -> Void)? = nil) {
+        oneTime = temporary != nil
+        _signIn = StateObject(wrappedValue: AppleSignIn(temporary: temporary))
+        _appleID = State(initialValue: temporary == nil ? (SigningRefresh.shared.account?.appleID ?? "") : "")
+    }
     @State private var password = ""
     @State private var code = ""
     @FocusState private var codeFocused: Bool
@@ -404,7 +421,11 @@ struct AppleSignInSheet: View {
             default: break
             }
         }
-        .onDisappear { signIn.cancel() }
+        .onDisappear {
+            password = ""
+            code = ""
+            signIn.cancel()
+        }
     }
 
     @ViewBuilder private var credentials: some View {
@@ -427,7 +448,9 @@ struct AppleSignInSheet: View {
                 Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
             }
         } footer: {
-            Text("Sign in with the Apple ID this copy of GalacWin was installed with. GalacWin signs in to Apple itself: your password does not leave this device and is not kept. What is kept, in this device's Keychain, is a token for Apple's developer service. An anisette server (\(URL(string: AppleSignIn.anisetteServers[0])?.host ?? "") first) supplies the device data Apple asks for, and sees neither your Apple ID nor your password.")
+            Text(oneTime
+                 ? "Use the Apple Account that signed GalacWin. Memory+ keeps the session in memory for this request only. It does not save your password or enroll you in automatic renewal. GalacWin contacts Apple and external anisette servers for device headers, starting with ani.sidestore.io."
+                 : "Use the Apple Account that signed GalacWin. For automatic renewal GalacWin saves your account and a developer token in this device’s Keychain. It does not save the password. GalacWin contacts Apple and external anisette servers for device headers, starting with ani.sidestore.io.")
         }
         .disabled(signIn.working)
     }

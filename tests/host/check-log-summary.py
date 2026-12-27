@@ -16,6 +16,24 @@ dock = (root / 'app/Madeira/MadeiraDock.swift').read_text()
 report = dock[dock.index('    struct Report {'):dock.index('    @MainActor private static var lastReport =')]
 summary = (root / 'app/Madeira/LogSummary.swift').read_text()
 checks = r'''
+let memory = LogSummary.facts(lines: [
+    "[INFO] [galacwin-memory] build=14 signed=off profile=yes usedMiB=256 availableMiB=4864 secret=redact-me",
+    "[galacwin-alloc] buffer bytes=16777216 heap=2 flags=4 secret=redact-me",
+    "[galacwin-alloc] buffer bytes=8192 heap=1",
+    "[galacwin-alloc] texture width=64 height=64",
+    "[fex-va] live arena=redact-me failed_range=redact-me",
+    "[mmap-place] ml1027 NO GAP FITS size=0x27c000",
+    "[win-name] text=Out of video memory trying to allocate a rendering resource redact-me"
+])
+let memoryText = LogSummary.text(memory, source: "synthetic")
+assert(memoryText.contains("signed=off profile=yes used=256 MiB available=4864 MiB"))
+assert(memoryText.contains("16777216 bytes") && memoryText.contains("texture creation failed"))
+assert(memoryText.contains("FEX virtual") && memoryText.contains("contiguous virtual") && memory.videoWarning)
+assert(!memoryText.contains("redact-me") && !memoryText.contains("JIT pool ran out"))
+let invalid = LogSummary.facts(lines: ["[galacwin-memory] build=14 signed=test profile=yes availableMiB=1",
+    "[galacwin-alloc] buffer bytes=garbage",
+    "[madeira-d3d12] ml1154 Metal REFUSED it, Metal-owned instead"])
+assert(invalid.firstBufferFailure == nil && invalid.memorySample == nil)
 let cs2 = #"""
 [22:02:13.263] [INFO] [build] v0.1.3 (4)
 [22:02:40.904] [ERR] ml1036: no hole fits a 896MB pool — SHRINKING to 560MB (the alternative is fatal)

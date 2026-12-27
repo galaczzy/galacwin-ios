@@ -58,6 +58,11 @@ jobs:
           python3 tests/host/check-x64-image-nocopy.py
           python3 tests/host/check-remote-metal-disabled.py
           python3 tests/host/check-runtime-components.py
+      - name: Verify Memory+ and diagnostics with simulated profiles only
+        run: |
+          command -v swiftc
+          python3 tests/host/check-signing-refresh.py
+          python3 tests/host/check-log-summary.py --require-swift
       - name: Check Steam connection recovery
         if: hashFiles('tests/host/check-steam-cm-transport.py') != ''
         run: python3 tests/host/check-steam-cm-transport.py

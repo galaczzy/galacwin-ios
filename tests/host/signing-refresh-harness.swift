@@ -113,6 +113,8 @@ final class Stub: URLProtocol {
     static var seen: [Seen] = []
     static var appIDs: [[String: Any]] = []
     static var capabilityEnabled = false
+    static var ignorePatch = false
+    static var profileID: String?
     static var resultCode = 0
     static var status = 200
     static var anisetteFails = false
@@ -124,9 +126,11 @@ final class Stub: URLProtocol {
     static var assignmentsStick = true
 
     static func profile(entitlements: [String], groups: [String] = [], team: String = "TEAM123456",
-                        appID: String = "com.willfaust.madeora.TEAM123456", days: Double = 7) -> Data {
+                        appID: String = "com.willfaust.madeora.TEAM123456", days: Double = 7,
+                        memory: Any? = nil) -> Data {
         var granted: [String: Any] = [:]
         for key in entitlements { granted[key] = true }
+        if let memory { granted[SigningProfile.increasedMemory] = memory }
         granted["application-identifier"] = "\(team).\(appID)"
         granted["com.apple.developer.team-identifier"] = team
         if !groups.isEmpty { granted["com.apple.security.application-groups"] = groups }
@@ -159,7 +163,7 @@ final class Stub: URLProtocol {
                 : ["result": "Headers", "X-Apple-I-MD": "otp", "X-Apple-I-MD-M": "machine", "X-Apple-I-MD-RINFO": "17106176"]
             answer = try! JSONSerialization.data(withJSONObject: json)
         } else if url.path.hasPrefix("/services/v1/bundleIds/") {
-            Stub.capabilityEnabled = true
+            if !Stub.ignorePatch { Stub.capabilityEnabled = true }
             answer = Data("{}".utf8)
         } else {
             status = Stub.status
@@ -194,7 +198,8 @@ final class Stub: URLProtocol {
             case "downloadTeamProvisioningProfile.action":
                 var granted = ["get-task-allow", "keychain-access-groups"]
                 if Stub.capabilityEnabled { granted.append("com.apple.developer.kernel.increased-memory-limit") }
-                plist["provisioningProfile"] = ["encodedProfile": Stub.profile(entitlements: granted, groups: Stub.assigned), "UUID": "x"]
+                plist["provisioningProfile"] = ["encodedProfile": Stub.profile(entitlements: granted, groups: Stub.assigned,
+                                                                             appID: Stub.profileID ?? bundleID), "UUID": "x"]
             default: break
             }
             answer = try! PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
@@ -246,6 +251,58 @@ func run(covering profile: SigningProfile = installed) async -> Result<(data: Da
 }
 func plist(_ seen: Stub.Seen) -> [String: Any] { (try? PropertyListSerialization.propertyList(from: seen.body, options: [], format: nil)) as? [String: Any] ?? [:] }
 var asked: [String] { Stub.seen.map { $0.url.lastPathComponent.replacingOccurrences(of: ".action", with: "") } }
+
+func memoryChecks() async {
+    let plain = SigningProfile(mobileprovision: Stub.profile(entitlements: []))!
+    for bad in [false, 1, "true"] as [Any] {
+        let p = SigningProfile(mobileprovision: Stub.profile(entitlements: [], memory: bad))!
+        check(!p.entitlements.contains(SigningProfile.increasedMemory), "only boolean true grants Memory+")
+    }
+    func request(_ enable: Bool, id: String = bundleID, user: SigningAccount = account) async
+        -> Result<DeveloperPortal.MemoryResult, Error> {
+        Stub.seen = []
+        do {
+            return .success(try await DeveloperPortal.memoryLimit(for: id, installed: plain, account: user,
+                                                                 enable: enable, session: session))
+        } catch { return .failure(error) }
+    }
+    var wrong = account
+    wrong.teamID = "OTHER"
+    var result = await request(true, user: wrong)
+    check((try? result.get()) == nil && Stub.seen.isEmpty, "wrong team never goes online")
+    result = await request(true, id: bundleID + ".JITHelper")
+    check((try? result.get()) == nil && Stub.seen.isEmpty, "extension cannot be selected")
+    var stale = account
+    stale.tokenExpires = Date.distantPast
+    result = await request(true, user: stale)
+    check((try? result.get()) == nil && Stub.seen.isEmpty, "expired temporary sign-in stops locally")
+    Stub.appIDs = []
+    result = await request(true)
+    check((try? result.get()) == nil && asked == ["get_headers", "listAppIds"], "missing ID is never registered")
+    Stub.appIDs = [["appIdId": "../OTHER", "identifier": bundleID]]
+    result = await request(true)
+    check((try? result.get()) == nil && asked.count == 2, "unsafe portal resource ID is refused")
+    Stub.appIDs = [["appIdId": "B", "identifier": bundleID + ".JITHelper"], ["appIdId": "A", "identifier": bundleID]]
+    Stub.profileID = bundleID + ".JITHelper"
+    result = await request(true)
+    check((try? result.get()) == nil && asked.count == 3, "mismatched profile prevents a change")
+    Stub.profileID = nil
+    let readOnly = ["get_headers", "listAppIds", "downloadTeamProvisioningProfile"]
+    result = await request(false)
+    check((try? result.get()) == .absent && asked == readOnly, "read-only check never enables the capability")
+    Stub.ignorePatch = true
+    result = await request(true)
+    check((try? result.get()) == nil && asked == readOnly + ["A", "downloadTeamProvisioningProfile"],
+          "a success status without a grant does not report success")
+    Stub.ignorePatch = false
+    result = await request(true)
+    check((try? result.get()) == .granted && asked == readOnly + ["A", "downloadTeamProvisioningProfile"]
+          && Stub.seen.filter { $0.method == "PATCH" }.count == 1, "first grant verified for the main ID only")
+    result = await request(true)
+    check((try? result.get()) == .alreadyGranted && asked == readOnly, "repeated request is idempotent")
+    Stub.capabilityEnabled = false
+    Stub.appIDs = []
+}
 
 func portalChecks() async {
     check(account.usable && installed.weekly && installed.entitlements.count == 5 && installed.certificates == [Data([1, 2, 3])],
@@ -460,6 +517,16 @@ let smsPrompt = #"{"method":"sms","selectedNumberId":1,"lastError":null,"numbers
           && object(.devices) == ["action": "devices"] && object(.resend) == ["action": "resend"], "answers are the JSON the library reads")
 
     // 1. No sign-in held; the first server's identity is no good, the second signs in.
+    let oldAccount = SigningAccountStore.held
+    let priorCount = SigningRefresh.shared.signedInCount
+    var oneTime: SigningAccount?
+    Library.reset { _ in .signedIn(signedIn) }
+    let transient = AppleSignIn(temporary: { oneTime = $0 })
+    transient.start(appleID: "example@example.org", password: "test-only")
+    _ = await until("temporary session") { transient.phase == .done }
+    check(oneTime?.anisetteServers == [defaults[0]] && SigningAccountStore.held == oldAccount
+          && SigningRefresh.shared.signedInCount == priorCount, "Memory+ neither stores a sign-in nor triggers renewal")
+    oneTime = nil
     SigningAccountStore.held = nil
     Library.reset { $0.server == defaults[0] ? .anisette("end provisioning error") : .signedIn(signedIn) }
     var signIn = AppleSignIn()
@@ -580,6 +647,7 @@ let smsPrompt = #"{"method":"sms","selectedNumberId":1,"lastError":null,"numbers
 }
 
 Task {
+    await memoryChecks()
     await portalChecks()
     await signInChecks()
     print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")

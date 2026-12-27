@@ -13676,7 +13676,15 @@ static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap
             }
         }
         if (!r->texture) r->texture = MTLDevice_newTexture(d->mtl_device, &ti);
-        if (!r->texture) { free(r); return mad_creation_failure(d, "newTexture"); }
+        if (!r->texture) {
+            static LONG failures;
+            if (InterlockedIncrement(&failures) <= 8)
+                d3d12_log("[galacwin-alloc] texture width=%llu height=%u depthOrArray=%u format=%u mips=%u heap=%u\n",
+                          (unsigned long long)desc->Width, (unsigned)desc->Height, (unsigned)desc->DepthOrArraySize,
+                          (unsigned)desc->Format, (unsigned)desc->MipLevels, (unsigned)heap_type);
+            free(r);
+            return mad_creation_failure(d, "newTexture");
+        }
         if (!r->hp_used && !r->placed_heap) mad_resident(d, r->texture);   /* ml1145: a placed one is resident through its heap */
         r->width = ti.width; r->height = ti.height;
         r->gpu_resource_id = ti.gpu_resource_id;
@@ -13767,7 +13775,16 @@ static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap
             }
         }
         if (!r->buffer) r->buffer = MTLDevice_newBuffer(d->mtl_device, &info);
-        if (!r->buffer) { free(r); return mad_creation_failure(d, "newBuffer"); }
+        if (!r->buffer) {
+            /* Only a final failure, after both placed and no-copy fallbacks.
+             * Log sizes, never addresses or application data. */
+            static LONG failures;
+            if (InterlockedIncrement(&failures) <= 8)
+                d3d12_log("[galacwin-alloc] buffer bytes=%llu heap=%u flags=%u\n",
+                          (unsigned long long)info.length, (unsigned)heap_type, (unsigned)desc->Flags);
+            free(r);
+            return mad_creation_failure(d, "newBuffer");
+        }
         if (!r->placed_heap) {
             mad_acct(r, heap_type == D3D12_HEAP_TYPE_DEFAULT ? MAD_CAT_BUF_PRIVATE : MAD_CAT_BUF_SHARED, info.length, +1);   /* ml1057 */
             mad_resident(d, r->buffer);

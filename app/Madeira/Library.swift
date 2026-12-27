@@ -2495,13 +2495,14 @@ struct LibraryBadges: View {
 /// Checked every 2 s.
 struct LibraryStatus: View {
     @State private var jit = false
-    @State private var memory = false
+    private let memory = GalacWinMemory.active
     let ticks = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some View {
         HStack(spacing: 8) {
             badge("JIT", jit)
-            badge("Memory+", memory)
-            if jit && memory {
+            if let memory { badge("Memory+", memory) }
+            else { Text("Memory+ ?").font(.footnote).foregroundStyle(.secondary) }
+            if jit && memory == true {
                 Text("Ready to play").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                     .padding(.leading, 4)
             }
@@ -2519,7 +2520,7 @@ struct LibraryStatus: View {
         .background((enabled ? Color.green : Color.red).opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .ignore).accessibilityLabel("\(label): \(enabled ? "enabled" : "unavailable")")
     }
-    private func update() { jit = StikJITHelper.ready; memory = EntitlementStatus.check().increasedMemory }
+    private func update() { jit = StikJITHelper.ready }
 }
 
 /// A section title with a count; with `collapsed` set, tapping the title
@@ -3020,6 +3021,9 @@ struct LibraryView: View {
             // toolbar's Enable JIT button.
             if settingsShow("ready to play", "JIT", "Memory+", "StikDebug", "status") {
                 Section { LibraryStatus().listRowBackground(Color.clear) }
+            }
+            if settingsShow("Memory+", "RAM", "memoria", "Apple", "perfil", "límite") {
+                MemoryPlusSection()
             }
             if settingsShow("JIT", "StikDebug", "built-in", "pairing", "LocalDevVPN") {
                 JITSettingsSection()

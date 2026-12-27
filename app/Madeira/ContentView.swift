@@ -1697,7 +1697,7 @@ struct ContentView: View {
         // The memory limit is the entitlement a session needs; the address map may
         // be the standard 63 GB one.
         if !ents.increasedMemory {
-            logStore.log("  Tip: Use GetMoreRam to add increased-memory-limit", level: .info)
+            logStore.log("  See Settings → Memory+ to check the profile and signature.", level: .info)
         }
     }
 
@@ -3765,26 +3765,24 @@ struct SetupGuideView: View {
                     guideRow(
                         icon: "cpu",
                         title: "JIT Compilation",
-                        detail: "Required for x86 code translation. On iOS 26, StikDebug must stay attached — assign the 'universal' or 'MeloNX' JIT script to Madeira in StikDebug."
+                        detail: "Required for x86 code translation. See Settings → JIT setup for the available methods."
                     )
                     guideRow(
                         icon: "memorychip",
                         title: "Increased Memory Limit",
-                        detail: "Raises the Jetsam memory threshold. Included in the app entitlements. If not detected, use GetMoreRam to inject it."
+                        detail: "Settings → Memory+ shows the permission in this signature and how much memory the app can currently use."
                     )
                     guideRow(
                         icon: "arrow.up.left.and.arrow.down.right",
                         title: "Extended Virtual Addressing",
-                        detail: "Expands virtual address space to ~64GB. Required for large games. Must be injected via GetMoreRam (free accounts can't provision this)."
+                        detail: "This separate permission affects the size of the address map. Memory+ does not change it."
                     )
                 }
 
                 Section("Setup Steps") {
-                    stepRow(number: 1, text: "Install Madeira via SideStore or Xcode")
-                    stepRow(number: 2, text: "Install GetMoreRam and run it to inject memory entitlements into your App ID")
-                    stepRow(number: 3, text: "Reinstall Madeira with the same IPA to apply injected entitlements")
-                    stepRow(number: 4, text: "In StikDebug, assign the 'universal' JIT script to Madeira and launch it")
-                    stepRow(number: 5, text: "Launch Madeira and tap 'Test JIT' to verify")
+                    stepRow(number: 1, text: "Open Settings → Memory+ before enabling JIT.")
+                    stepRow(number: 2, text: "If you requested more memory, sign again with the updated profile and install over this copy. Keep the same Apple Account and App ID.")
+                    stepRow(number: 3, text: "Confirm the status in Memory+, then run Test JIT execution in JIT setup.")
                 }
 
                 Section("About") {

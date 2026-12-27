@@ -95,6 +95,13 @@ enum LogSummary {
         var poolTotal: UInt64 = 0
         var exhausted = 0
         var exhaustedWant: UInt64 = 0
+        var memorySample: String?
+        var firstBufferFailure: UInt64?
+        var textureFailures = 0
+        var fexFailures = 0
+        var mapFailures = 0
+        var videoWarning = false
+        var deviceLost = false
         var tailGrants: [UInt64] = []
         var dock: [String: String] = [:]
 
@@ -231,6 +238,29 @@ enum LogSummary {
                 facts.smallPool = true
             }
             if line.contains("SMALL JIT POOL") { facts.smallPool = true }
+            // Only allow known status words and bounded numeric fields from
+            // these records. Do not copy window titles, addresses or raw lines.
+            if line.contains("[galacwin-memory] build=14 ") {
+                let fields = LogSummary.fields(String(line.prefix(512)))
+                if let signed = fields["signed"], ["on", "off", "unknown"].contains(signed),
+                   let profile = fields["profile"], ["yes", "no", "unknown"].contains(profile),
+                   let available = UInt32(fields["availableMiB"] ?? "") {
+                    let used = UInt32(fields["usedMiB"] ?? "").map(String.init) ?? "?"
+                    facts.memorySample = "GalacWin 14 Memory+ signed=\(signed) profile=\(profile) used=\(used) MiB available=\(available) MiB at launch"
+                }
+            } else if line.hasPrefix("[galacwin-alloc] buffer bytes="), facts.firstBufferFailure == nil {
+                facts.firstBufferFailure = UInt64(LogSummary.fields(String(line.prefix(128)))["bytes"] ?? "")
+            } else if line.hasPrefix("[galacwin-alloc] texture ") {
+                facts.textureFailures += 1
+            } else if line.hasPrefix("[fex-va] live "), line.contains("failed_range=") {
+                facts.fexFailures += 1
+            } else if line.hasPrefix("[mmap-place] "), line.contains("NO GAP FITS") {
+                facts.mapFailures += 1
+            } else if line.hasPrefix("[win-name] "), line.contains("Out of video memory trying to allocate") {
+                facts.videoWarning = true
+            } else if line.hasPrefix("[madeira-d3d12] "), line.contains("failed AND the device no longer answers") {
+                facts.deviceLost = true
+            }
             if let r = line.range(of: "JIT pool: RX="), let s = line[r.upperBound...].range(of: "size=") {
                 facts.poolMB = Int(line[s.upperBound...].prefix { $0.isNumber })
             }
@@ -275,6 +305,15 @@ enum LogSummary {
         }
 
         var problems: [String] = []
+        if let sample = f.memorySample { out.append(sample) }
+        if let size = f.firstBufferFailure {
+            problems.append("Metal buffer creation failed. First request of this kind was \(size) bytes.")
+        }
+        if f.textureFailures > 0 { problems.append("Metal texture creation failed.") }
+        if f.deviceLost { problems.append("The graphics device stopped responding.") }
+        if f.fexFailures > 0 { problems.append("FEX virtual allocation failure records = \(f.fexFailures).") }
+        if f.mapFailures > 0 { problems.append("No contiguous virtual range fit \(f.mapFailures) request(s).") }
+        if f.videoWarning { problems.append("The game reported a video memory allocation error.") }
         if f.smallPool, let mb = f.poolMB {
             problems.append("The JIT pool (the memory games' code runs from) got \(mb) MB"
                 + (f.poolWantedMB.map { " instead of \($0) MB" } ?? "")

@@ -9,25 +9,62 @@ private func _SecTaskCopyValueForEntitlement(
     _ task: SecTaskRef,
     _ entitlement: NSString,
     _ error: NSErrorPointer
-) -> CFTypeRef?
+) -> Unmanaged<CFTypeRef>?
 
 @_silgen_name("SecTaskCreateFromSelf")
 private func _SecTaskCreateFromSelf(
     _ allocator: CFAllocator?
 ) -> SecTaskRef?
 
+// SecTask Create/Copy both transfer ownership to the caller. Settings polls
+// these values, so retaining a task on every tick leaks for the whole session.
+private func signedValue(_ key: String) -> CFTypeRef? {
+    guard let task = _SecTaskCreateFromSelf(nil) else { return nil }
+    defer { Unmanaged<CFTypeRef>.fromOpaque(UnsafeRawPointer(task)).release() }
+    return _SecTaskCopyValueForEntitlement(task, key as NSString, nil)?.takeRetainedValue()
+}
+
 func checkAppEntitlement(_ ent: String) -> Bool {
-    guard let task = _SecTaskCreateFromSelf(nil) else { return false }
+    (signedValue(ent) as? NSNumber)?.boolValue == true
+}
 
-    guard let value = _SecTaskCopyValueForEntitlement(task, ent as NSString, nil) else {
-        return false
+enum GalacWinMemory {
+    // The executable's signature cannot change during this process. A missing
+    // value is inconclusive if even the application identifier is unreadable.
+    private static let applicationID = signedValue("application-identifier") as? String
+    static let active: Bool? = applicationID == nil ? nil : checkAppEntitlement(SigningProfile.increasedMemory)
+    static var mainID: String? {
+        guard let id = Bundle.main.bundleIdentifier, let profile = SigningProfile.embedded,
+              let team = profile.teamID, profile.appIdentifier == id,
+              applicationID == team + "." + id else { return nil }
+        return id
     }
 
-    if let number = value as? NSNumber {
-        return number.boolValue
+    struct Sample {
+        let used: UInt64?
+        let available: UInt64
+        var estimatedLimit: UInt64? { used.map { $0 + available } }
+
+        static func read() -> Sample {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+            let result = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            return Sample(used: result == KERN_SUCCESS ? info.phys_footprint >> 20 : nil,
+                          available: jit_available_memory() >> 20)
+        }
     }
 
-    return false
+    static var summary: String {
+        let sample = Sample.read()
+        let signed = active.map { $0 ? "on" : "off" } ?? "unknown"
+        let profile = SigningProfile.embedded.map { $0.entitlements.contains(SigningProfile.increasedMemory) ? "yes" : "no" }
+        return "[galacwin-memory] build=14 signed=\(signed) profile=\(profile ?? "unknown")"
+            + " usedMiB=\(sample.used.map(String.init) ?? "unknown") availableMiB=\(sample.available)"
+    }
 }
 
 struct EntitlementStatus {
@@ -179,5 +216,6 @@ enum DeviceDiagnostics {
     /// At each launch: the values that change while the app runs.
     static func logLaunch() {
         LogStore.shared.log("[device] launch: \(signing()) \(addressMap()) available=\(jit_available_memory() >> 20)MB \(power())")
+        LogStore.shared.log(GalacWinMemory.summary)
     }
 }

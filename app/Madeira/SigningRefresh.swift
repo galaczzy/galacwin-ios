@@ -2,6 +2,7 @@
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
 
 import Security
+import Combine
 import SwiftUI
 import UIKit
 
@@ -75,7 +76,13 @@ struct SigningProfile {
         self.expires = expires
         certificates = plist["DeveloperCertificates"] as? [Data] ?? []
         let granted = plist["Entitlements"] as? [String: Any] ?? [:]
-        entitlements = Set(granted.keys)
+        // An explicit false, a number or a string must not count as a grant.
+        var keys = Set(granted.keys)
+        let value = granted[Self.increasedMemory] as? NSNumber
+        if value.map({ CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue }) != true {
+            keys.remove(Self.increasedMemory)
+        }
+        entitlements = keys
         groups = granted[Self.appGroups] as? [String] ?? []
         teamID = (plist["TeamIdentifier"] as? [String])?.first ?? granted["com.apple.developer.team-identifier"] as? String
         // "ABCDE12345.com.example.app": the App ID is what follows the team.
@@ -249,6 +256,26 @@ enum SigningAccountStore {
 
 // MARK: - Apple's developer portal
 
+// Both the short-lived machine headers and the portal requests carry private
+// data. Do not let URLSession replay either POST or PATCH at a redirect target.
+private final class PortalTransport: NSObject, URLSessionTaskDelegate {
+    static let shared = PortalTransport()
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// The few developer-portal requests a refresh takes, as Xcode makes them (and
 /// SideStore and isideload after it), signed in with a `SigningAccount`.
 struct DeveloperPortal {
@@ -287,7 +314,7 @@ struct DeveloperPortal {
     private static let appGroupsFeature = "APG3427HIY"
     /// The client Apple's servers are told is asking: its own sign-in daemon.
     private static let clientHeaders = [
-        "X-Mme-Client-Info": "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        "X-Mme-Client-Info": "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
         "User-Agent": "akd/1.0 CFNetwork/808.1.4",
         "X-Xcode-Version": "14.2 (14C18)",
         "X-Apple-App-Info": "com.apple.gs.xcode.auth",
@@ -300,7 +327,8 @@ struct DeveloperPortal {
     private let session: URLSession
 
     /// Asks an anisette server for the identity's headers: the first that gives them.
-    static func open(_ account: SigningAccount, session: URLSession = .shared) async throws -> DeveloperPortal {
+    static func open(_ account: SigningAccount, session: URLSession = PortalTransport.session) async throws -> DeveloperPortal {
+        guard account.usable else { throw Failure.signInRefused }
         var failure = Failure.anisette("none was given")
         for server in account.anisetteServers {
             do {
@@ -325,7 +353,7 @@ struct DeveloperPortal {
         ])
         let data: Data, response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: PortalTransport.shared)
         } catch {
             throw Failure.anisette(error.localizedDescription)
         }
@@ -358,7 +386,7 @@ struct DeveloperPortal {
 
     private func answer(to request: URLRequest) async throws -> (Data, Int) {
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: PortalTransport.shared)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if status == 401 { throw Failure.signInRefused }
             return (data, status)
@@ -430,7 +458,10 @@ struct DeveloperPortal {
                            "bundleType": "bundle", "hasExclusiveManagedCapabilities": false] as [String: Any],
             "relationships": ["bundleIdCapabilities": ["data": [capability]]],
         ] as [String: Any]]
-        let url = URL(string: "\(Self.service)/v1/bundleIds/\(app.id)")!
+        guard Self.validResourceID(app.id),
+              let url = URL(string: "\(Self.service)/v1/bundleIds/\(app.id)") else {
+            throw Failure.unexpected("Invalid App ID from the portal.")
+        }
         let (data, status) = try await answer(to: signed(url, method: "PATCH", contentType: "application/vnd.api+json",
                                                          body: JSONSerialization.data(withJSONObject: body)))
         guard (200..<300).contains(status) else {
@@ -479,7 +510,7 @@ struct DeveloperPortal {
     /// (its app groups among it) and listing one of its certificates.
     static func renewedProfile(for bundleID: String, named name: String, account: SigningAccount,
                                covering installed: SigningProfile,
-                               session: URLSession = .shared) async throws -> (data: Data, profile: SigningProfile) {
+                               session: URLSession = PortalTransport.session) async throws -> (data: Data, profile: SigningProfile) {
         let portal = try await open(account, session: session)
         let app: AppID
         if let registered = try await portal.appID(for: bundleID) {
@@ -507,6 +538,41 @@ struct DeveloperPortal {
                 + "so a new profile cannot renew it. Install Madeira again.")
         }
         return new
+    }
+
+    private static func validResourceID(_ id: String) -> Bool {
+        (1...128).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45
+        }
+    }
+
+    enum MemoryResult: Equatable { case absent, alreadyGranted, granted }
+    enum MemoryError: Error { case wrongIdentity, missingApp, invalidProfile, unconfirmed }
+
+    /// Only the current main app. Never register IDs, change groups, or install a
+    /// profile here. A new entitlement requires signing the executable again.
+    static func memoryLimit(for bundleID: String, installed: SigningProfile, account: SigningAccount,
+                            enable: Bool, session: URLSession = PortalTransport.session) async throws -> MemoryResult {
+        guard !bundleID.isEmpty, installed.appIdentifier == bundleID,
+              installed.teamID == account.teamID, account.usable else { throw MemoryError.wrongIdentity }
+        if let expiry = account.tokenExpires, expiry <= Date() { throw Failure.signInRefused }
+        let portal = try await open(account, session: session)
+        guard let app = try await portal.appID(for: bundleID), app.identifier == bundleID,
+              validResourceID(app.id) else { throw MemoryError.missingApp }
+
+        func grantsMemory() async throws -> Bool {
+            let candidate = (try await portal.profile(for: app)).profile
+            guard candidate.teamID == account.teamID, candidate.appIdentifier == bundleID,
+                  candidate.expires > Date() else { throw MemoryError.invalidProfile }
+            return candidate.entitlements.contains(SigningProfile.increasedMemory)
+        }
+        if try await grantsMemory() { return .alreadyGranted }
+        guard enable else { return .absent }
+        try Task.checkCancellation()
+        try await portal.enableIncreasedMemory(for: app)
+        // A successful PATCH alone does not establish that the profile grants it.
+        guard try await grantsMemory() else { throw MemoryError.unconfirmed }
+        return .granted
     }
 }
 
@@ -560,6 +626,8 @@ struct DeveloperPortal {
     /// per row, of which UIKit presents the first and refuses the rest, and SwiftUI then
     /// closes the one on screen, the sign-in under way with it.
     @Published var signingIn = false
+    // A temporary Memory+ session must not trigger an unrelated renewal.
+    var managingMemory = false
 
     private init() { update() }
 
@@ -626,7 +694,7 @@ struct DeveloperPortal {
     }
 
     private func refreshIfDue() {
-        guard account != nil, let days = daysLeft, !working else { return }
+        guard !managingMemory, account != nil, let days = daysLeft, !working else { return }
         // A refresh that failed is not tried again for six hours; one that could not
         // start (no LocalDevVPN) costs nothing and is.
         let rested = Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: Self.attemptedKey) > 6 * 3600
@@ -651,7 +719,7 @@ struct DeveloperPortal {
     @discardableResult
     func refresh(automatic: Bool = false) -> Bool {
         let installed = SigningProfile.installed
-        guard !working, let account, let main = SigningProfile.embedded, !installed.isEmpty else { return false }
+        guard !working, !managingMemory, let account, let main = SigningProfile.embedded, !installed.isEmpty else { return false }
         func stop(_ message: String, unreachable: Bool = false) -> Bool {
             guard !automatic else { return false }
             deviceUnreachable = unreachable
@@ -773,6 +841,134 @@ struct DeveloperPortal {
 }
 
 // MARK: - Settings and the offer
+
+/// Host-only controls. Looking at Settings is offline. The temporary login has
+/// no access to the renewal account or its automatic profile installer.
+struct MemoryPlusSection: View {
+    private enum Request: String, Identifiable {
+        case check, enable
+        var id: String { rawValue }
+    }
+    @ObservedObject private var signing = SigningRefresh.shared
+    @State private var sample = GalacWinMemory.Sample.read()
+    @State private var confirm = false
+    @State private var login: Request?
+    @State private var working = false
+    @State private var response: String?
+    @State private var verified = false
+    private let active = GalacWinMemory.active
+
+    private var profile: Bool? {
+        SigningProfile.embedded.map { $0.entitlements.contains(SigningProfile.increasedMemory) }
+    }
+    private var advice: String {
+        if active == true {
+            return "Esta copia tiene Memory+. iPadOS decide cuánto permite usar en cada momento."
+        }
+        if GalacWinMemory.mainID == nil {
+            return "No se pudo verificar el identificador y el equipo de esta copia. Por seguridad no se modificará tu cuenta."
+        }
+        if verified || profile == true && response == nil {
+            return "El perfil permite Memory+, pero la firma actual no lo incluye. Vuelve a firmar el mismo IPA con un perfil actualizado que conserve el permiso. Instálalo encima, sin borrar GalacWin."
+        }
+        return "Solicita el permiso solo para esta app. El cambio se aplica al volver a firmar. No borres GalacWin ni tus juegos."
+    }
+
+    var body: some View {
+        Section {
+            DisclosureGroup {
+                LabeledContent("Perfil instalado", value: profile.map { $0 ? "Permitido" : "Sin permiso" } ?? "Desconocido")
+                if let used = sample.used {
+                    LabeledContent("En uso", value: "\(used) MiB")
+                }
+                LabeledContent("Disponible para la app", value: "\(sample.available) MiB")
+                if let limit = sample.estimatedLimit {
+                    LabeledContent("Límite estimado", value: "\(limit) MiB")
+                }
+                Text(advice).font(.footnote).foregroundStyle(.secondary)
+                if active == false, GalacWinMemory.mainID != nil {
+                    Text("Se usará una sesión temporal de Apple y servidores externos de anisette para obtener cabeceras del dispositivo. Elige la cuenta que usaste para firmar GalacWin. La consulta pide un perfil a Apple sin instalarlo.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if working {
+                        ProgressView("Consultando a Apple…")
+                    } else {
+                        Button("Consultar perfil en Apple") { begin(.check) }
+                        if !verified {
+                            Button("Solicitar Memory+") { confirm = true }
+                                .confirmationDialog("¿Activar el límite ampliado en el identificador de GalacWin?",
+                                                    isPresented: $confirm, titleVisibility: .visible) {
+                                    Button("Solicitar solo para GalacWin") { begin(.enable) }
+                                    Button("Cancelar", role: .cancel) {}
+                                } message: {
+                                    Text("Se modificará el App ID de esta instalación si falta el permiso. No se modifican las extensiones ni se instalan perfiles.")
+                                }
+                        }
+                    }
+                    if let response { Text(response).font(.footnote) }
+                }
+            } label: {
+                LabeledContent {
+                    Text(active.map { $0 ? "Activo" : "Inactivo" } ?? "Sin verificar")
+                } label: {
+                    Label("Memory+ · GalacWin 14", systemImage: "memorychip")
+                }
+            }
+            .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+                sample = .read()
+            }
+            .sheet(item: $login, onDismiss: {
+                if !working { signing.managingMemory = false }
+            }) { request in
+                AppleSignInSheet(temporary: { account in submit(request, account: account) })
+            }
+        }
+    }
+
+    private func begin(_ request: Request) {
+        guard !working, !signing.working, !signing.signingIn, !signing.managingMemory,
+              !isDebuggerAttached(), !JITCoordinator.shared.busy else {
+            response = "Abre GalacWin de nuevo y usa Memory+ antes de activar JIT o renovar la firma."
+            return
+        }
+        signing.managingMemory = true
+        login = request
+    }
+
+    private func submit(_ request: Request, account: SigningAccount) {
+        guard !working, signing.managingMemory, !signing.working,
+              let id = GalacWinMemory.mainID, let installed = SigningProfile.embedded,
+              active == false, !isDebuggerAttached(), !JITCoordinator.shared.busy else {
+            response = "No se pudo validar esta sesión. No se hizo la solicitud."
+            return
+        }
+        response = nil
+        working = true
+        Task { @MainActor in
+            defer {
+                working = false
+                signing.managingMemory = false
+            }
+            do {
+                let result = try await DeveloperPortal.memoryLimit(for: id, installed: installed, account: account,
+                                                                   enable: request == .enable)
+                verified = result != .absent
+                switch result {
+                case .granted: response = "Apple ya incluyó el permiso en el nuevo perfil. Falta volver a firmar."
+                case .alreadyGranted: response = "Apple ya concede el permiso. No se cambió el App ID."
+                case .absent: response = "El perfil de Apple aún no concede Memory+."
+                }
+            } catch DeveloperPortal.MemoryError.missingApp {
+                response = "No se encontró el App ID exacto de esta copia. No se creó otro."
+            } catch DeveloperPortal.Failure.signInRefused {
+                response = "Apple rechazó la sesión. Comprueba la cuenta de firma."
+            } catch DeveloperPortal.Failure.apple(let code, _) {
+                response = "Apple devolvió el código \(code). Comprueba el perfil antes de volver a solicitar el permiso."
+            } catch {
+                response = "No se pudo confirmar el permiso. Consulta el perfil antes de repetir la solicitud."
+            }
+        }
+    }
+}
 
 /// Settings › Signing: when this copy's signing runs out, the refresh, and the Apple ID
 /// sign-in for a copy no installer left one for. Empty for a copy whose signing does not

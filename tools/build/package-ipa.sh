@@ -62,10 +62,16 @@ bundle_required=(
 for path in "${bundle_required[@]}"; do
   [[ -e "$path" ]] || { echo "ERROR: required bundle resource missing: $path" >&2; exit 1; }
 done
-codesign -d --entitlements :- "$APP" 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit' || {
-  echo "ERROR: packaged app is missing the allow-jit entitlement" >&2
-  exit 1
-}
+codesign -d --entitlements :- "$APP" 2>/dev/null | python3 -c '
+import plistlib, sys
+actual = plistlib.loads(sys.stdin.buffer.read())
+required = {"com.apple.security.cs.allow-jit", "get-task-allow",
+            "com.apple.developer.kernel.increased-memory-limit",
+            "com.apple.developer.kernel.extended-virtual-addressing"}
+if set(actual) != required or any(actual[key] is not True for key in required):
+    sys.exit("ERROR: unexpected ad-hoc signature entitlements")
+print("GalacWin requested Memory+, extended addressing, JIT and debugging")
+'
 
 mkdir -p "$DIST/Payload"
 ditto "$APP" "$DIST/Payload/Madeira.app"

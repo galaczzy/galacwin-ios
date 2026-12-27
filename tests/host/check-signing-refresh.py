@@ -123,6 +123,21 @@ require(renewed.index('portal.appID(for: bundleID)') < renewed.index('portal.add
         'an App ID that has run out is registered again before the profile is asked for')
 require('portal.enableIncreasedMemory(for: app)' in renewed and '"INCREASED_MEMORY_LIMIT"' in portal,
         'a new App ID gets Increased Memory Limit when the installed copy is signed with it')
+memory = block(portal, 'static func memoryLimit(')
+require('installed.appIdentifier == bundleID' in memory and 'installed.teamID == account.teamID' in memory
+        and 'candidate.teamID == account.teamID' in memory and 'candidate.appIdentifier == bundleID' in memory
+        and 'validResourceID(app.id)' in memory and 'candidate.expires > Date()' in memory
+        and all(word not in memory for word in ['addAppID(', 'assign(', 'install(', 'UserDefaults', 'LogStore']),
+        'Memory+ targets one registered app without changing groups, installing profiles or logging identities')
+require('completionHandler(nil)' in block(signing, 'private final class PortalTransport')
+        and portal.count('session.data(for: request, delegate: PortalTransport.shared)') == 2,
+        'the portal client refuses redirects for both machine headers and developer requests')
+controls = block(signing, 'struct MemoryPlusSection')
+require('MemoryPlusSection()' in library and 'confirmationDialog(' in controls
+        and 'AppleSignInSheet(temporary:' in controls and 'GalacWinMemory.mainID' in controls
+        and 'enable: request == .enable' in controls and 'SigningAccountStore' not in controls
+        and 'isDebuggerAttached()' in controls and 'JITCoordinator.shared.busy' in controls,
+        'the main app requests a temporary session and asks before changing the capability')
 require('installed.entitlements.subtracting(new.profile.entitlements)' in renewed and 'guard missing.isEmpty' in renewed
         and 'isDisjoint(with: new.profile.certificates)' in renewed,
         'only a profile that grants what the copy is signed with, for one of its certificates, is accepted')
